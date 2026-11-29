@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: explora-compiler
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
