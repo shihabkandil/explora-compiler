@@ -18,5 +18,7 @@ COPY --chown=node scripts ./scripts
 RUN npx tsx scripts/setup-arduino.mts
 
 ENV PORT=7860
+# Render routes outside traffic to the container, so listen on every interface here.
+ENV COMPILE_HOST=0.0.0.0
 EXPOSE 7860
 CMD ["npx", "tsx", "server/compile-server.ts"]

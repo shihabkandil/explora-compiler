@@ -4,6 +4,8 @@ import { compileSketch } from './arduino';
 
 // COMPILE_PORT for local development; PORT is set by the host (Render) in production.
 const PORT = Number(process.env.COMPILE_PORT ?? process.env.PORT ?? 8787);
+/** Only this computer can reach it unless COMPILE_HOST says otherwise (the Docker image sets 0.0.0.0). */
+const HOST = process.env.COMPILE_HOST ?? '127.0.0.1';
 const MAX_BODY = 256 * 1024;
 /**
  * Shared secret with the playground site. When set (production), only requests carrying it in
@@ -45,5 +47,5 @@ const server = createServer((req, res) => {
 });
 
 if (!process.env.VITEST) {
-  server.listen(PORT, () => console.log(`compile server on http://localhost:${PORT}${KEY ? ' (key required)' : ''}`));
+  server.listen(PORT, HOST, () => console.log(`compile server on http://${HOST}:${PORT}${KEY ? ' (key required)' : ''}`));
 }

@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkSketch } from './sketchGuard';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CACHE_DIR = path.join(ROOT, '.build-cache');
@@ -29,16 +30,46 @@ export interface CompileResult {
   cached?: boolean;
 }
 
-export function runCli(args: string[]): Promise<{ code: number; out: string }> {
+/** A compile that runs longer than this is stopped (so one program can't block everyone). */
+export const COMPILE_TIMEOUT_MS = 120_000;
+const MAX_LOG = 20_000;
+
+/**
+ * Only what the compiler needs: never the server's own secrets (COMPILER_KEY and friends),
+ * so nothing a program does at compile time can find them in its environment.
+ */
+function compilerEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ARDUINO_DIRECTORIES_USER: USER_DIR };
+  for (const k of ['PATH', 'HOME', 'TMPDIR', 'LANG']) if (process.env[k]) env[k] = process.env[k];
+  return env;
+}
+
+export function runCli(args: string[], timeoutMs = COMPILE_TIMEOUT_MS): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn(cliPath(), args, {
-      env: { ...process.env, ARDUINO_DIRECTORIES_USER: USER_DIR },
-    });
+    // Its own process group, so a timeout stops the compiler and everything it started.
+    const child = spawn(cliPath(), args, { env: compilerEnv(), detached: true });
     let out = '';
-    child.stdout.on('data', (d) => (out += d));
-    child.stderr.on('data', (d) => (out += d));
-    child.on('error', (e) => resolve({ code: -1, out: String(e) }));
-    child.on('close', (code) => resolve({ code: code ?? -1, out }));
+    const add = (d: Buffer) => {
+      if (out.length < MAX_LOG) out += d;
+    };
+    const timer = setTimeout(() => {
+      try {
+        process.kill(-child.pid!, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+      resolve({ code: -1, out: out + '\nThe compile took too long and was stopped.' });
+    }, timeoutMs);
+    child.stdout.on('data', add);
+    child.stderr.on('data', add);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ code: -1, out: String(e) });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? -1, out: out.slice(0, MAX_LOG) });
+    });
   });
 }
 
@@ -56,8 +87,13 @@ export function compileSketch(code: string): Promise<CompileResult> {
   return job;
 }
 
+/** How many compiled programs are kept for instant re-runs. */
+const CACHE_KEEP = 300;
+
 async function doCompile(code: string): Promise<CompileResult> {
-  const hash = createHash('sha256').update(code).digest('hex').slice(0, 16);
+  const refused = checkSketch(code);
+  if (refused) return { ok: false, log: refused };
+  const hash = createHash('sha256').update(code).digest('hex').slice(0, 32);
   const dir = path.join(CACHE_DIR, hash);
   const hexFile = path.join(dir, 'out', 'sketch.ino.hex');
   if (existsSync(hexFile)) {
@@ -66,11 +102,30 @@ async function doCompile(code: string): Promise<CompileResult> {
   const sketchDir = path.join(dir, 'sketch');
   await mkdir(sketchDir, { recursive: true });
   await writeFile(path.join(sketchDir, 'sketch.ino'), code);
-  const { code: exit, out } = await runCli([
-    'compile', '--fqbn', FQBN, '--build-path', path.join(dir, 'build'),
-    '--output-dir', path.join(dir, 'out'), sketchDir,
-  ]);
-  const log = cleanLog(out, sketchDir);
-  if (exit !== 0 || !existsSync(hexFile)) return { ok: false, log };
-  return { ok: true, hex: await readFile(hexFile, 'utf8'), log };
+  try {
+    const { code: exit, out } = await runCli([
+      'compile', '--fqbn', FQBN, '--build-path', path.join(dir, 'build'),
+      '--output-dir', path.join(dir, 'out'), sketchDir,
+    ]);
+    const log = cleanLog(out, sketchDir);
+    if (exit !== 0 || !existsSync(hexFile)) {
+      await rm(dir, { recursive: true, force: true });
+      return { ok: false, log };
+    }
+    return { ok: true, hex: await readFile(hexFile, 'utf8'), log };
+  } finally {
+    // Keep only the .hex: build folders are megabytes each.
+    await rm(path.join(dir, 'build'), { recursive: true, force: true });
+    await rm(sketchDir, { recursive: true, force: true });
+    await pruneCache().catch(() => {});
+  }
+}
+
+/** Forget the oldest compiled programs beyond CACHE_KEEP, so the disk can't fill up. */
+async function pruneCache() {
+  const names = await readdir(CACHE_DIR);
+  if (names.length <= CACHE_KEEP) return;
+  const aged = await Promise.all(names.map(async (n) => ({ n, t: (await stat(path.join(CACHE_DIR, n))).mtimeMs })));
+  aged.sort((a, b) => a.t - b.t);
+  for (const { n } of aged.slice(0, aged.length - CACHE_KEEP)) await rm(path.join(CACHE_DIR, n), { recursive: true, force: true });
 }
